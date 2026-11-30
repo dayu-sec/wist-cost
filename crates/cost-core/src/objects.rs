@@ -5,8 +5,9 @@
 //!
 //! 对象键沿用设计 §4 的布局：
 //! `cost/{vendor}/{cost_basis}/{yyyy}/{mm}/{shard_id}.ndjson`
-//! （客户由 `billing_account_uin` → 客户清单映射，与资产侧同一份关系；harvest 生产侧后缀是 `.ndjson.zst`，
-//! zstd 解压在 W1 补——本层只负责"给我 key 就还我字节"）。
+//! （客户由 `billing_account_uin` → 客户清单映射，与资产侧同一份关系；
+//! harvest 当前写的是**明文** `.ndjson`，与这里的默认模板逐字一致。zstd 压缩是
+//! 两侧都要改的独立演进（W1），在那之前不要单方面在任一侧换后缀）。
 
 use std::collections::HashMap;
 use std::sync::Mutex;

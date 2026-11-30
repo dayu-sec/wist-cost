@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "wist-cost 命令行：migrate / ingest / healthz"
+description = "wist-cost：成本入账服务（migrate / ingest / serve / healthz）"
 
 [[bin]]
 name = "wist-cost"
@@ -14,6 +14,15 @@ path = "src/main.rs"
 cost-core.workspace = true
 cost-store.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
+hex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+sha2.workspace = true
+axum = "0.8"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "fs", "time", "signal", "net"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,109 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "wist.cost.bill.v1",
+  "title": "成本账单数据面帧正文",
+  "description": "一个账期账单的分片。外层是数据面既有的 `<长度> <头JSON> CBILL: <正文>` 信封（资产用的是 `DSNAP:`）；本 schema 只描述正文。明细行不在本文件重定义，直接引用 harvest-cost-v1 的 detail.schema.json。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "batch_id",
+    "range",
+    "currency",
+    "period_source",
+    "fetched_at",
+    "chunk",
+    "total_rows",
+    "lines"
+  ],
+  "properties": {
+    "schema": { "const": "wist.cost.bill.v1" },
+
+    "batch_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "一次采集的标识，同一批的所有分片共用。重放同一批必须沿用同一个 batch_id；内容不可变（见 README「重放语义」）。"
+    },
+
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "范围身份（六元组），与 harvest-cost-v1 的 manifest.range 完全一致。",
+      "required": [
+        "source_code",
+        "vendor",
+        "billing_account_uin",
+        "cost_basis",
+        "period_start",
+        "period_end"
+      ],
+      "properties": {
+        "source_code": { "type": "string", "minLength": 1 },
+        "vendor": { "type": "string", "enum": ["TENCENT_CLOUD", "ALIYUN"] },
+        "billing_account_uin": { "type": "string", "minLength": 1 },
+        "cost_basis": { "type": "string", "enum": ["CHARGE", "CONSUMPTION"] },
+        "period_start": { "type": "string", "format": "date" },
+        "period_end": { "type": "string", "format": "date" }
+      }
+    },
+
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+
+    "period_source": {
+      "type": "string",
+      "enum": ["cloud_api", "legacy_import"]
+    },
+
+    "fetched_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "采集时刻（带时区）。同一批重放必须沿用同一个值，保证帧字节可复现。"
+    },
+
+    "chunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "total", "rows", "bytes", "sha256"],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "分片序号，从 1 起，与 total 一起构成完整集合。"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "本批分片总数。接收端收齐 1..total 才认为批次完整。"
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "本分片的行数，必须等于 lines 的长度。"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "lines 按 NDJSON 编码后的字节数（每行一个 detail 对象，行尾 \\n，UTF-8）。"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "上述 NDJSON 字节的 sha256（小写十六进制）。"
+        }
+      }
+    },
+
+    "total_rows": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "整批行数（所有分片 rows 之和）。接收端用它做交叉校验。"
+    },
+
+    "lines": {
+      "type": "array",
+      "description": "本分片的明细行。形状由 harvest-cost-v1 的 detail.schema.json 定义（权威）。",
+      "items": { "$ref": "../harvest-cost-v1/detail.schema.json" }
+    }
+  }
+}

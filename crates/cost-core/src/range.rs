@@ -18,12 +18,15 @@ use crate::error::CostError;
 pub enum Vendor {
     #[serde(rename = "TENCENT_CLOUD")]
     TencentCloud,
+    #[serde(rename = "ALIYUN")]
+    Aliyun,
 }
 
 impl Vendor {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::TencentCloud => "TENCENT_CLOUD",
+            Self::Aliyun => "ALIYUN",
         }
     }
 }
@@ -221,5 +224,17 @@ mod tests {
         let month = range(CostBasis::Charge, "2026-11-01", "2026-11-30");
         assert!(month.contains_date("2026-11-10".parse().unwrap()));
         assert!(!month.contains_date("2026-12-01".parse().unwrap()));
+    }
+
+    #[test]
+    fn vendor_serializes_both_supported_clouds() {
+        assert_eq!(Vendor::TencentCloud.as_str(), "TENCENT_CLOUD");
+        assert_eq!(Vendor::Aliyun.as_str(), "ALIYUN");
+        assert_eq!(
+            serde_json::to_string(&Vendor::Aliyun).unwrap(),
+            "\"ALIYUN\""
+        );
+        let parsed: Vendor = serde_json::from_str("\"ALIYUN\"").unwrap();
+        assert_eq!(parsed, Vendor::Aliyun);
     }
 }

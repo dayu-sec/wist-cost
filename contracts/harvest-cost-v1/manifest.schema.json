@@ -80,7 +80,8 @@
         "vendor": {
           "type": "string",
           "enum": [
-            "TENCENT_CLOUD"
+            "TENCENT_CLOUD",
+            "ALIYUN"
           ]
         },
         "billing_account_uin": {

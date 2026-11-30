@@ -151,10 +151,14 @@ impl Manifest {
             })
     }
 
-    /// 整个 manifest 的内容摘要（版本级完整性 + 重放判定用）。
+    /// 一批账单的**内容摘要**（版本完整性 + 入账去重判定用）。
     ///
-    /// 覆盖范围身份、币种、口径、分片身份与行数——任何一项不同都会改变摘要，
-    /// 因此不能用同一个 `batch_id` 偷偷改内容。
+    /// 只覆盖「数据本身」：范围身份、币种、口径、分片身份（id/行数/sha256）与总行数。
+    /// **不包含** `batch_id` / `fetched_at` / `request_ids` —— 那三项是「这一次跑」的身份，
+    /// 不改变数据。因此同一个账期每天重采、数据没变 → 摘要相同 → 入账判 `unchanged`，
+    /// 不新建版本（否则每天重采会把库撑大几十倍）。
+    ///
+    /// 反过来：任何真实变化（行、行数、分片）都会改变摘要，一定能落成一个新版本。
     pub fn content_sha256(&self) -> String {
         let shards: Vec<String> = self
             .shards
@@ -162,18 +166,13 @@ impl Manifest {
             .map(|shard| format!("{}:{}:{}", shard.id, shard.rows, shard.sha256))
             .collect();
         let canonical = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             self.schema,
-            self.batch_id,
             self.range.identity_key(),
             self.currency,
             self.period_source.as_str(),
-            self.fetched_at,
             self.total_rows,
             shards.join(","),
-            self.request_ids.join(","),
-            self.range.period_start,
-            self.range.period_end,
         );
         let digest = Sha256::digest(canonical.as_bytes());
         format!("{digest:x}")
@@ -298,11 +297,23 @@ mod tests {
     }
 
     #[test]
-    fn content_digest_tracks_content() {
+    fn content_digest_tracks_content_but_not_the_run() {
         let manifest = manifest();
+
+        // 同一个账期重新采一次（新 `batch_id` / 新 `fetched_at` / 新 `request_ids`）
+        // 但数据一模一样 → 摘要必须相同，入账才能判 `unchanged`。
+        let mut next_run = manifest.clone();
+        next_run.batch_id = "tencent-cloud-prod:cost-20261113T003000Z".to_string();
+        next_run.fetched_at = "2026-11-13T00:30:00+08:00".to_string();
+        next_run.request_ids = vec!["req-next-run".to_string()];
+        assert_eq!(manifest.content_sha256(), next_run.content_sha256());
+
+        // 数据变了就必须变。
         let mut changed = manifest.clone();
-        changed.batch_id = "tencent-cloud-prod:cost-20261113T003000Z".to_string();
+        changed.shards[0].sha256 = "0".repeat(64);
         assert_ne!(manifest.content_sha256(), changed.content_sha256());
+
+        // 确定性。
         assert_eq!(manifest.content_sha256(), manifest.clone().content_sha256());
     }
 }

@@ -1,0 +1,98 @@
+name: Build & Test
+
+# 与 `wist-harvest` 的 `build-and-test.yml` 同一套骨架：fmt + clippy + release 构建/测试。
+#   · **没有跨仓检出**：用例全部用仓内 fixture 与契约样例，拉别仓只会让构建被别仓染红；
+#   · **clippy（-D warnings）**：本仓声明的门禁，CI 必须与本地一致；
+#   · **`--locked`**：与 release 的编译命令一致，锁文件漂移在 CI 就红。
+on:
+  push:
+    branches:
+      - "*"
+  pull_request:
+    types: [opened, reopened]
+    branches:
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout wist-cost
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cargo fmt
+        run: cargo fmt --all --check
+
+      # 只跑 ubuntu：clippy 的 lint 集合跟工具链版本走，两个 OS 都跑只是双倍噪声。
+      - name: Cargo clippy
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo build (release)
+        run: cargo build --release --locked --all
+
+      - name: Cargo test (release)
+        run: cargo test --release --locked --all
+
+  # 契约自检：无 PG 的契约校验（fixture 驱动）。与上面同一批用例，
+  # 单列是为了让「契约与消费方同仓」这件事在 CI 上有个显式的名字。
+  contract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Contract fixtures validate
+        run: cargo test --locked -p cost-core
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout wist-cost
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Generate coverage report
+        run: |
+          cargo llvm-cov --workspace --lcov --output-path lcov.info -- --test-threads=1
+          ls -la lcov.info
+
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          flags: unittests
+          name: coverage-${{ github.ref_name }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # CODECOV_TOKEN 是**组织级** Secret；本仓第一次跑时若还没作用到本仓，
+          # 上传会 401 —— 那不该把整条构建染红（覆盖率没传上去 ≠ 代码错了）。
+          fail_ci_if_error: false
+          verbose: true

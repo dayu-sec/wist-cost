@@ -65,6 +65,19 @@ impl Harness {
             .await
     }
 
+    /// 带客户号入账（数据面入口的路径）。
+    async fn ingest_as(
+        &self,
+        manifest: &Manifest,
+        tenant: &str,
+    ) -> Result<IngestReport, StoreError> {
+        let objects = LocalObjectStore::new(&self.objects_root);
+        let ingestor = Ingestor::new(&self.store, &objects, ShardKeyLayout::design_default());
+        ingestor
+            .ingest_as(manifest, "fixtures/manifest-sample.json", tenant)
+            .await
+    }
+
     async fn scalar_i64(&self, sql: &str) -> i64 {
         sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_one(self.store.pool())
@@ -118,6 +131,15 @@ fn write_shard(root: &Path, manifest: &Manifest, shard_id: &str, bytes: &[u8]) {
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
+}
+
+/// 用一批新的分片字节改写 manifest 里的分片元信息（行数 / 字节数 / sha256 / 总行数）。
+fn retarget_shard(raw: &mut serde_json::Value, index: usize, bytes: &[u8]) {
+    let rows = bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+    raw["shards"][index]["rows"] = serde_json::json!(rows);
+    raw["shards"][index]["bytes"] = serde_json::json!(bytes.len() as u64);
+    raw["shards"][index]["sha256"] = serde_json::json!(sha256_hex(bytes));
+    raw["total_rows"] = serde_json::json!(rows);
 }
 
 // ── 1. 契约样例完成一次入账 ─────────────────────────────────────────────────
@@ -264,6 +286,52 @@ async fn amounts_keep_null_zero_and_negative_distinct() {
     );
 }
 
+// ── 2b. 同一范围重新采一次、数据没变（新 batch_id）：不得新开版本 ────────────
+#[tokio::test]
+#[ignore = "需要一次性 PG：设置 WIST_COST_TEST_DATABASE_URL 后加 --include-ignored"]
+async fn a_new_batch_with_identical_content_is_a_no_op() {
+    let harness = Harness::new().await;
+
+    let bytes = fixture_shard_bytes();
+    let mut raw = fixture_manifest_value();
+    let manifest = manifest_from(raw.clone());
+    write_shard(&harness.objects_root, &manifest, "0001", &bytes);
+    let first = harness.ingest(&manifest).await.expect("首次入账");
+
+    // 账单每天重采：新 batch_id / 新 fetched_at / 新 request_ids，但分片字节完全一致。
+    raw["batch_id"] = serde_json::json!("tencent-cloud-prod:cost-20261114T003000Z");
+    raw["fetched_at"] = serde_json::json!("2026-11-14T00:30:00+08:00");
+    raw["request_ids"] = serde_json::json!(["req-2026-11-14"]);
+    let resampled = manifest_from(raw);
+    assert_eq!(
+        manifest.content_sha256(),
+        resampled.content_sha256(),
+        "内容摘要不能把“这一次跑”算进去，否则每日重采永远对不上"
+    );
+    write_shard(&harness.objects_root, &resampled, "0001", &bytes);
+
+    let second = harness.ingest(&resampled).await.expect("重采入账");
+    assert_eq!(second.outcome, PublishOutcome::Unchanged);
+    assert_eq!(second.version_id, first.version_id, "不得新建版本");
+    assert_eq!(
+        second.batch_id, first.batch_id,
+        "报告里的 batch_id 应当是库里实际生效的那一批"
+    );
+
+    assert_eq!(
+        harness
+            .scalar_i64("select count(*) from cost_range_version")
+            .await,
+        1,
+        "连 staging 版本都不该留"
+    );
+    assert_eq!(
+        harness.scalar_i64("select count(*) from cost_detail").await,
+        3,
+        "明细不能因为重采而多一份"
+    );
+}
+
 // ── 3. 同一 manifest 连入账两次：行数不变、金额不翻倍、有效版本只有一个 ──────
 #[tokio::test]
 #[ignore = "需要一次性 PG：设置 WIST_COST_TEST_DATABASE_URL 后加 --include-ignored"]
@@ -311,7 +379,7 @@ async fn replaying_the_same_manifest_changes_nothing() {
     );
 }
 
-// ── 4. 同范围新批次：整段替换，旧版本保留可回滚 ─────────────────────────────
+// ── 4. 同范围新批次且内容真的变了：整段替换，旧版本保留可回滚 ──────────────
 #[tokio::test]
 #[ignore = "需要一次性 PG：设置 WIST_COST_TEST_DATABASE_URL 后加 --include-ignored"]
 async fn new_batch_for_same_range_supersedes_the_old_version() {
@@ -323,10 +391,21 @@ async fn new_batch_for_same_range_supersedes_the_old_version() {
     write_shard(&harness.objects_root, &manifest, "0001", &bytes);
     let first = harness.ingest(&manifest).await.expect("首次入账");
 
-    // 同一七元组、新 batch_id（分片字节不变，补采的常见形态）。
+    // 同一六元组、新 batch_id，且**内容真的变了**（补采常见形态：多一条/金额被修正）。
+    // 这里把最后一行再追加一次：行数 3 → 4，金额多一笔 -3.2。
+    let last_line_start = bytes[..bytes.len().saturating_sub(1)]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|at| at + 1)
+        .unwrap_or(0);
+    let mut changed_bytes = bytes.clone();
+    changed_bytes.extend_from_slice(&bytes[last_line_start..]);
+
     raw["batch_id"] = serde_json::json!("tencent-cloud-prod:cost-20261113T003000Z");
+    raw["fetched_at"] = serde_json::json!("2026-11-13T00:30:00+08:00");
+    retarget_shard(&mut raw, 0, &changed_bytes);
     let replayed = manifest_from(raw);
-    write_shard(&harness.objects_root, &replayed, "0001", &bytes);
+    write_shard(&harness.objects_root, &replayed, "0001", &changed_bytes);
     let second = harness.ingest(&replayed).await.expect("补采入账");
 
     assert_eq!(second.outcome, PublishOutcome::Published);
@@ -344,7 +423,7 @@ async fn new_batch_for_same_range_supersedes_the_old_version() {
             .scalar_i64("select count(*) from cost_range where source_code = 'tencent-cloud-prod'")
             .await,
         1,
-        "七元组相同 → 还是同一个范围"
+        "六元组相同 → 还是同一个范围"
     );
     assert_eq!(
         harness
@@ -353,7 +432,7 @@ async fn new_batch_for_same_range_supersedes_the_old_version() {
                 second.version_id
             ))
             .await,
-        3
+        4
     );
     assert_eq!(
         harness
@@ -363,7 +442,7 @@ async fn new_batch_for_same_range_supersedes_the_old_version() {
             ))
             .await
             .as_deref(),
-        Some("9.300000000000"),
+        Some("6.100000000000"),
         "替换不是累加：有效版本金额不能翻倍"
     );
 
@@ -381,8 +460,109 @@ async fn new_batch_for_same_range_supersedes_the_old_version() {
     );
     assert_eq!(
         harness.scalar_i64("select count(*) from cost_detail").await,
-        6,
-        "两个版本各自的 3 行都保留（可回滚），但只有有效版本参与汇总"
+        7,
+        "两个版本各自的明细都保留（可回滚），但只有有效版本参与汇总"
+    );
+}
+
+// ── 4b. 同一 batch_id 改内容：拒绝（批次内容不可变） ───────────────────────
+#[tokio::test]
+#[ignore = "需要一次性 PG：设置 WIST_COST_TEST_DATABASE_URL 后加 --include-ignored"]
+async fn changing_the_content_under_the_same_batch_id_is_rejected() {
+    let harness = Harness::new().await;
+
+    let bytes = fixture_shard_bytes();
+    let mut raw = fixture_manifest_value();
+    let manifest = manifest_from(raw.clone());
+    write_shard(&harness.objects_root, &manifest, "0001", &bytes);
+    let first = harness.ingest(&manifest).await.expect("首次入账");
+
+    // 同一个 batch_id，偷偷把分片内容换掉。
+    let last_line_start = bytes[..bytes.len().saturating_sub(1)]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|at| at + 1)
+        .unwrap_or(0);
+    let mut changed_bytes = bytes.clone();
+    changed_bytes.extend_from_slice(&bytes[last_line_start..]);
+    retarget_shard(&mut raw, 0, &changed_bytes);
+    let mutated = manifest_from(raw);
+    write_shard(&harness.objects_root, &mutated, "0001", &changed_bytes);
+
+    let err = harness.ingest(&mutated).await.expect_err("必须拒绝");
+    assert_eq!(err.code(), "batch_content_immutable");
+
+    // 已发布的版本与明细一字不动。
+    assert_eq!(
+        harness
+            .scalar_i64("select count(*) from cost_range_version")
+            .await,
+        1
+    );
+    assert_eq!(
+        harness
+            .scalar_i64(&format!(
+                "select count(*) from cost_detail where version_id = {}",
+                first.version_id
+            ))
+            .await,
+        3
+    );
+}
+
+// ── 4c. 更旧的批次到得比新版晚：拒绝回退 ───────────────────────────────
+#[tokio::test]
+#[ignore = "需要一次性 PG：设置 WIST_COST_TEST_DATABASE_URL 后加 --include-ignored"]
+async fn an_older_batch_cannot_overwrite_a_newer_one() {
+    let harness = Harness::new().await;
+
+    let bytes = fixture_shard_bytes();
+    let mut raw = fixture_manifest_value();
+    let manifest = manifest_from(raw.clone());
+    write_shard(&harness.objects_root, &manifest, "0001", &bytes);
+    let first = harness.ingest(&manifest).await.expect("首次入账");
+
+    // 数据面 rescue 重投：一个**更早采的**批次迟到，内容也不一样（多了行）。
+    // 如果让它落库，就会把更新的数据顶回去。
+    let last_line_start = bytes[..bytes.len().saturating_sub(1)]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|at| at + 1)
+        .unwrap_or(0);
+    let mut older_bytes = bytes.clone();
+    older_bytes.extend_from_slice(&bytes[last_line_start..]);
+    raw["batch_id"] = serde_json::json!("tencent-cloud-prod:cost-20261111T003000Z");
+    retarget_shard(&mut raw, 0, &older_bytes);
+    let older = manifest_from(raw);
+    write_shard(&harness.objects_root, &older, "0001", &older_bytes);
+
+    // 注意：fixture 的 fetched_at 是 2026-11-12，这里不动 → 比它更旧。
+    let err = harness
+        .ingest(&older)
+        .await
+        .expect_err("更旧的批次必须拒绝");
+    assert_eq!(err.code(), "stale_batch");
+
+    // 已发布版本与明细一字不动。
+    assert_eq!(
+        harness
+            .scalar_i64("select count(*) from cost_range_version where state = 'published'")
+            .await,
+        1
+    );
+    assert_eq!(
+        harness
+            .scalar_text(&format!(
+                "select batch_id from cost_range_version where id = {}",
+                first.version_id
+            ))
+            .await
+            .as_deref(),
+        Some(manifest.batch_id.as_str())
+    );
+    assert_eq!(
+        harness.scalar_i64("select count(*) from cost_detail").await,
+        3
     );
 }
 
@@ -608,5 +788,64 @@ async fn money_columns_are_numeric_with_twelve_decimals() {
     assert_eq!(
         Money::parse("9.300000000000").unwrap(),
         Money::parse("9.3").unwrap()
+    );
+}
+
+// ── 10. 客户号：落库，且不允许跨客户覆盖同一范围 ──────────────────────────
+//
+// 范围身份是六元组（哪个账号的哪个月），不含客户；客户号由网关在数据面绑定，
+// 作为归属属性写入版本与明细。**同一范围已经属于客户 A 时，客户 B 的投递必须被拒**，
+// 否则就是「客户 B 的账单静默覆盖了客户 A 的」。
+#[tokio::test]
+#[ignore = "需要一次性 PG：设置 WIST_COST_TEST_DATABASE_URL 后加 --include-ignored"]
+async fn tenant_is_recorded_and_cross_tenant_overwrite_is_rejected() {
+    let harness = Harness::new().await;
+
+    let manifest = manifest_from(fixture_manifest_value());
+    let bytes = fixture_shard_bytes();
+    write_shard(&harness.objects_root, &manifest, "0001", &bytes);
+
+    let report = harness
+        .ingest_as(&manifest, "cust-a")
+        .await
+        .expect("首次入账");
+    assert_eq!(report.outcome, PublishOutcome::Published);
+
+    // 版本与明细都带上了客户号。
+    assert_eq!(
+        harness
+            .scalar_text("select tenant_id from cost_range_version where state = 'published'")
+            .await
+            .as_deref(),
+        Some("cust-a")
+    );
+    assert_eq!(
+        harness
+            .scalar_i64("select count(*) from cost_detail where tenant_id = 'cust-a'")
+            .await,
+        3
+    );
+
+    // 同一范围、新 batch、另一个客户 → 拒绝；已发布的数据一字不动。
+    let mut raw = fixture_manifest_value();
+    raw["batch_id"] = serde_json::json!("tencent-cloud-prod:cost-20261113T003000Z");
+    let other = manifest_from(raw);
+    write_shard(&harness.objects_root, &other, "0001", &bytes);
+
+    let err = harness
+        .ingest_as(&other, "cust-b")
+        .await
+        .expect_err("跨客户覆盖必须拒绝");
+    assert!(
+        matches!(err, StoreError::TenantConflict { .. }),
+        "错误类型不对：{err:?}"
+    );
+    assert_eq!(
+        harness
+            .scalar_text("select tenant_id from cost_range_version where state = 'published'")
+            .await
+            .as_deref(),
+        Some("cust-a"),
+        "被拒绝的投递不能改动已发布版本"
     );
 }

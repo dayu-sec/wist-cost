@@ -48,6 +48,16 @@ impl PgStore {
         Ok(Self { pool })
     }
 
+    /// 延迟建连：进程可以比 PG 先起，健康检查会报 `degraded` 而不是起不来。
+    ///
+    /// 采集/入库服务用这个：容器先起来、PG 随后就绪（或重建）时不需要重启容器。
+    pub fn connect_lazy(database_url: &str) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_lazy(database_url)?;
+        Ok(Self { pool })
+    }
+
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }

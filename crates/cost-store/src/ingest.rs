@@ -16,7 +16,12 @@
 //! - 每天/每月的汇总只从"有效版本"重算（W1），不做增量累加。
 //!
 //! 失败语义：整批事务回滚。staging 版本与明细一起消失，上一版有效快照原样保留。
+//!
+//! 例外：**内容没变就不写**。同一范围的每日重采若分片字节与当前有效版本完全一致
+//! （内容摘要相同，`batch_id` 可以不同），直接返回 `unchanged`，不建新版本 ——
+//! 账单每天采一次是常态，不能为了“感知不到的变化”每天多存一份明细。
 
+use chrono::{DateTime, Utc};
 use cost_core::objects::{ObjectStore, ShardKeyLayout};
 use cost_core::verify::{AmountTotals, VerifiedBatch, verify_batch};
 use cost_core::{Manifest, Money};
@@ -33,6 +38,8 @@ pub enum PublishOutcome {
     /// 新版本已发布，旧版本转 `superseded`。
     Published,
     /// 同一 `batch_id` + 同一内容摘要的重复投递：不加版本、不动数据。
+    ///
+    /// 只看**内容摘要**，不看 `batch_id`：每天重采同一账期、数没变 → 走这一支。
     Unchanged,
 }
 
@@ -42,6 +49,8 @@ pub struct IngestReport {
     pub outcome: PublishOutcome,
     pub range_id: i64,
     pub version_id: i64,
+    /// `Unchanged` 时是**库中有效版本**的 `batch_id`（本次投递的批次在文档里另说）；
+    /// `Published` 时就是本次的 `batch_id`。
     pub batch_id: String,
     pub range: String,
     pub period_source: String,
@@ -76,14 +85,35 @@ impl<'a> Ingestor<'a> {
         }
     }
 
+    /// 从文件/回放入账：没有网关，也就没有客户号，落 `unknown`。
     pub async fn ingest(
         &self,
         manifest: &Manifest,
         manifest_uri: &str,
     ) -> Result<IngestReport, StoreError> {
+        self.ingest_as(manifest, manifest_uri, UNKNOWN_TENANT).await
+    }
+
+    /// 带客户号入账（数据面入口用）。
+    ///
+    /// `tenant_id` 是网关绑定的客户号：写进版本与明细，**不进范围身份**。
+    /// 同一范围如果已经属于另一个客户，直接拒绝（不允许跨客户静默覆盖）。
+    pub async fn ingest_as(
+        &self,
+        manifest: &Manifest,
+        manifest_uri: &str,
+        tenant_id: &str,
+    ) -> Result<IngestReport, StoreError> {
+        let tenant_id = tenant_id.trim();
+        let tenant_id = if tenant_id.is_empty() {
+            UNKNOWN_TENANT
+        } else {
+            tenant_id
+        };
         // 1) 契约校验 + 分片字节校验（不占事务，失败得快）。
         let batch = verify_batch(manifest, self.objects, &self.layout).await?;
         let content_sha256 = manifest.content_sha256();
+        let fetched_at = manifest.fetched_at_utc()?;
         let months: Vec<MonthRows> = batch
             .months()
             .into_iter()
@@ -103,25 +133,64 @@ impl<'a> Ingestor<'a> {
             .await?;
 
         let range_id = upsert_range(&mut tx, manifest).await?;
+        let published = fetch_published(&mut tx, range_id).await?;
 
-        // 3) 重放判定：同一批次、同一内容、仍是有效版本 → 什么都不做。
-        if let Some((version_id, rows, bytes)) =
-            find_identical_published(&mut tx, range_id, manifest, &content_sha256).await?
-        {
-            tx.commit().await?;
-            return Ok(IngestReport {
-                outcome: PublishOutcome::Unchanged,
-                range_id,
-                version_id,
-                batch_id: manifest.batch_id.clone(),
-                range: describe_range(manifest),
-                period_source: manifest.period_source.as_str().to_string(),
-                rows,
-                bytes,
-                superseded_version_id: None,
-                months,
-                totals: batch.totals.clone(),
-            });
+        if let Some(published) = &published {
+            // 2.5) 串户保护：同一范围已属于别的客户时，不允许覆盖。
+            if published.tenant_id != tenant_id
+                && published.tenant_id != UNKNOWN_TENANT
+                && tenant_id != UNKNOWN_TENANT
+            {
+                return Err(StoreError::TenantConflict {
+                    range: describe_range(manifest),
+                    existing: published.tenant_id.clone(),
+                    incoming: tenant_id.to_string(),
+                });
+            }
+
+            // 3) 去重判定：同一范围、同一内容摘要 → 什么都不做。
+            //
+            // 不看 `batch_id`：账单每天重采一次是常态，数据没变就不应该每天新开一个版本。
+            if published.sha256.eq_ignore_ascii_case(&content_sha256) {
+                tx.commit().await?;
+                return Ok(IngestReport {
+                    outcome: PublishOutcome::Unchanged,
+                    range_id,
+                    version_id: published.id,
+                    batch_id: published.batch_id.clone(),
+                    range: describe_range(manifest),
+                    period_source: manifest.period_source.as_str().to_string(),
+                    rows: published.rows,
+                    bytes: published.bytes,
+                    superseded_version_id: None,
+                    months,
+                    totals: batch.totals.clone(),
+                });
+            }
+
+            // 3.5) 同一 `batch_id` 但内容不同 → 拒绝。
+            //
+            // `batch_id` 是“一次采集”的身份，它的内容不可变；这条与上面的“看内容不看 batch_id”
+            // 不矛盾：去重回答“数据没变就不用写”，这里回答“同一次采集不许悔改”。
+            if published.batch_id == manifest.batch_id {
+                return Err(StoreError::BatchContentImmutable {
+                    range: describe_range(manifest),
+                    batch_id: manifest.batch_id.clone(),
+                });
+            }
+
+            // 3.6) 更旧的采购批次不允许覆盖更新的：数据面会重投失败帧（rescue），
+            // 一次迟到的旧批次不能把已经发布的新数字顶掉。
+            if published
+                .fetched_at
+                .is_some_and(|existing| fetched_at <= existing)
+            {
+                return Err(StoreError::StaleBatch {
+                    range: describe_range(manifest),
+                    incoming: manifest.fetched_at.clone(),
+                    published: published.fetched_at.map(|at| at.to_rfc3339()),
+                });
+            }
         }
 
         // 4) staging 版本 + 明细。
@@ -132,10 +201,11 @@ impl<'a> Ingestor<'a> {
             manifest_uri,
             &content_sha256,
             &batch,
+            tenant_id,
         )
         .await?;
         ensure_partitions(&mut tx, &batch).await?;
-        insert_details(&mut tx, version_id, &batch).await?;
+        insert_details(&mut tx, version_id, &batch, tenant_id).await?;
 
         // 5) 对账：库里行数 / 金额必须与 Rust 侧逐列一致（设计 §7 的等价性验证）。
         reconcile(&mut tx, version_id, &batch).await?;
@@ -221,26 +291,46 @@ async fn upsert_range(conn: &mut PgConnection, manifest: &Manifest) -> Result<i6
     Ok(row.0)
 }
 
-/// 已经是有效版本、且批次与内容都相同 → 这一次投递是重放。
-async fn find_identical_published(
+/// 当前有效版本的关键字段（去重 / 串户 / 内容不可变 / 新旧顺序都看它）。
+pub(crate) struct PublishedVersion {
+    id: i64,
+    batch_id: String,
+    sha256: String,
+    rows: u64,
+    bytes: u64,
+    fetched_at: Option<DateTime<Utc>>,
+    tenant_id: String,
+}
+
+/// `fetch_published` 的行类型（`cost_range_version` 的有效版本）。
+type PublishedRow = (i64, String, String, i64, i64, Option<DateTime<Utc>>, String);
+
+async fn fetch_published(
     conn: &mut PgConnection,
     range_id: i64,
-    manifest: &Manifest,
-    content_sha256: &str,
-) -> Result<Option<(i64, u64, u64)>, StoreError> {
-    let row: Option<(i64, i64, i64)> = sqlx::query_as(
-        "select id, rows, bytes from cost_range_version
-         where range_id = $1 and state = 'published'
-           and batch_id = $2 and sha256 = $3",
+) -> Result<Option<PublishedVersion>, StoreError> {
+    let row: Option<PublishedRow> = sqlx::query_as(
+        "select id, batch_id, sha256, rows, bytes, fetched_at, tenant_id
+             from cost_range_version where range_id = $1 and state = 'published'",
     )
     .bind(range_id)
-    .bind(&manifest.batch_id)
-    .bind(content_sha256)
     .fetch_optional(&mut *conn)
     .await?;
-
-    Ok(row.map(|(id, rows, bytes)| (id, rows.max(0) as u64, bytes.max(0) as u64)))
+    Ok(row.map(
+        |(id, batch_id, sha256, rows, bytes, fetched_at, tenant_id)| PublishedVersion {
+            id,
+            batch_id,
+            sha256,
+            rows: rows.max(0) as u64,
+            bytes: bytes.max(0) as u64,
+            fetched_at,
+            tenant_id,
+        },
+    ))
 }
+
+/// 文件/回放入账时的客户号：没有网关，也就没有客户。
+pub const UNKNOWN_TENANT: &str = "unknown";
 
 async fn insert_staging_version(
     conn: &mut PgConnection,
@@ -249,13 +339,14 @@ async fn insert_staging_version(
     manifest_uri: &str,
     content_sha256: &str,
     batch: &VerifiedBatch,
+    tenant_id: &str,
 ) -> Result<i64, StoreError> {
     let fetched_at = manifest.fetched_at_utc()?;
     let version_id: i64 = sqlx::query_scalar(
         "insert into cost_range_version (
              range_id, batch_id, state, rows, bytes, manifest_uri,
-             sha256, period_source, computed_at, rule_version, fetched_at
-         ) values ($1, $2, 'staging', $3, $4, $5, $6, $7, now(), $8, $9)
+             sha256, period_source, computed_at, rule_version, fetched_at, tenant_id
+         ) values ($1, $2, 'staging', $3, $4, $5, $6, $7, now(), $8, $9, $10)
          returning id",
     )
     .bind(range_id)
@@ -267,6 +358,7 @@ async fn insert_staging_version(
     .bind(manifest.period_source.as_str())
     .bind(cost_core::RULE_VERSION)
     .bind(fetched_at)
+    .bind(tenant_id)
     .fetch_one(&mut *conn)
     .await?;
     Ok(version_id)
@@ -291,6 +383,7 @@ async fn insert_details(
     conn: &mut PgConnection,
     version_id: i64,
     batch: &VerifiedBatch,
+    tenant_id: &str,
 ) -> Result<(), StoreError> {
     // 28 列 × 200 行 = 5600 个参数，远低于 PG 的 65535 上限。
     const CHUNK_ROWS: usize = 200;
@@ -304,7 +397,8 @@ async fn insert_details(
                      resource_id, resource_key, resource_name, payer_uin, owner_uin,
                      pay_mode_name, action_type_name, pay_time, fee_begin_time, fee_end_time,
                      provider_detail_id, bill_id, order_id, currency,
-                     real_cost, cash_amount, voucher_amount, incentive_amount, transfer_amount
+                     real_cost, cash_amount, voucher_amount, incentive_amount, transfer_amount,
+                     tenant_id
                  ) ",
             );
 
@@ -335,6 +429,7 @@ async fn insert_details(
                     .push_bind(&line.order_id)
                     .push_bind(&line.currency);
                 push_money(&mut row, &amounts);
+                row.push_bind(tenant_id);
             });
 
             builder.build().execute(&mut *conn).await?;
